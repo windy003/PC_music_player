@@ -18,14 +18,15 @@ except ImportError:
     GLOBAL_HOTKEY_AVAILABLE = False
     print("警告: 无法导入win32api，全局快捷键功能将不可用")
 
-from PyQt5.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QHBoxLayout, 
-                             QWidget, QPushButton, QLabel, QSlider, QListWidget, 
-                             QFileDialog, QMessageBox, QSystemTrayIcon, QMenu, 
+from PyQt5.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QHBoxLayout,
+                             QWidget, QPushButton, QLabel, QSlider, QListWidget,
+                             QFileDialog, QMessageBox, QSystemTrayIcon, QMenu,
                              QAction, QComboBox, QSplitter, QListWidgetItem, QShortcut,
                              QLineEdit, QInputDialog, QDialog, QFormLayout, QKeySequenceEdit,
-                             QDialogButtonBox, QGroupBox)
-from PyQt5.QtCore import Qt, QTimer, QUrl, pyqtSignal, QSettings, QEvent
-from PyQt5.QtGui import QIcon, QPixmap, QFont, QKeySequence
+                             QDialogButtonBox, QGroupBox, QFrame, QProgressBar)
+from PyQt5.QtCore import (Qt, QTimer, QUrl, pyqtSignal, QSettings, QEvent,
+                          QPropertyAnimation)
+from PyQt5.QtGui import QIcon, QPixmap, QFont, QKeySequence, QCursor
 from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent, QMediaPlaylist
 import json
 import pygame
@@ -70,7 +71,9 @@ class GlobalHotkeyProcess:
             'show_window': 'Ctrl+Alt+Shift+M',
             'toggle_play': 'Ctrl+Alt+Shift+P',
             'previous_song': 'Ctrl+Alt+Shift+Left',
-            'next_song': 'Ctrl+Alt+Shift+Right'
+            'next_song': 'Ctrl+Alt+Shift+Right',
+            'volume_up': 'Ctrl+Alt+Shift+Up',
+            'volume_down': 'Ctrl+Alt+Shift+Down'
         }
     
     def start(self, hotkeys=None):
@@ -125,6 +128,22 @@ class GlobalHotkeyProcess:
         if self.is_running and self.command_queue:
             try:
                 self.command_queue.put(('update_hotkeys', hotkeys))
+            except:
+                pass
+
+    def pause(self):
+        """暂停全局热键（设置/录制快捷键期间调用）"""
+        if self.is_running and self.command_queue:
+            try:
+                self.command_queue.put(('pause',))
+            except:
+                pass
+
+    def resume(self):
+        """恢复全局热键注册"""
+        if self.is_running and self.command_queue:
+            try:
+                self.command_queue.put(('resume',))
             except:
                 pass
     
@@ -243,11 +262,9 @@ class GlobalHotkeyProcess:
 
             return (modifiers, key) if key else None
         
-        def register_hotkeys():
-            """注册热键"""
+        def unregister_all_hotkeys():
+            """注销当前已注册的所有热键"""
             nonlocal registered_hotkeys
-
-            # 先注销已注册的热键
             for hotkey_id in registered_hotkeys:
                 try:
                     user32 = ctypes.windll.user32
@@ -256,12 +273,21 @@ class GlobalHotkeyProcess:
                     pass
             registered_hotkeys.clear()
 
+        def register_hotkeys():
+            """注册热键"""
+            nonlocal registered_hotkeys
+
+            # 先注销已注册的热键
+            unregister_all_hotkeys()
+
             # 注册新的热键
             hotkey_ids = {
                 'show_window': 1,
                 'toggle_play': 2,
                 'previous_song': 3,
-                'next_song': 4
+                'next_song': 4,
+                'volume_up': 5,
+                'volume_down': 6
             }
 
             success_count = 0
@@ -310,6 +336,7 @@ class GlobalHotkeyProcess:
         try:
             # 初始注册热键
             register_hotkeys()
+            paused = False
             # 主消息循环
             while running:
                 try:
@@ -321,6 +348,15 @@ class GlobalHotkeyProcess:
                             break
                         elif cmd[0] == 'update_hotkeys':
                             hotkeys.update(cmd[1])
+                            # 暂停期间只记录新值，等 resume 时再统一注册
+                            if not paused:
+                                register_hotkeys()
+                        elif cmd[0] == 'pause':
+                            # 设置/录制快捷键时暂停，避免旧热键被触发
+                            paused = True
+                            unregister_all_hotkeys()
+                        elif cmd[0] == 'resume':
+                            paused = False
                             register_hotkeys()
                     except:
                         pass
@@ -349,6 +385,10 @@ class GlobalHotkeyProcess:
                                 event_queue.put('previous_song')
                             elif hotkey_id == 4:
                                 event_queue.put('next_song')
+                            elif hotkey_id == 5:
+                                event_queue.put('volume_up')
+                            elif hotkey_id == 6:
+                                event_queue.put('volume_down')
                     except Exception:
                         pass
 
@@ -383,76 +423,275 @@ class GlobalHotkeyProcess:
 
 # 自定义按键捕获输入框
 class HotkeyLineEdit(QLineEdit):
+    """只读输入框，点击本身或右侧“录制”按钮后进入录制状态，
+    再按下自定义快捷键组合即可完成录入（Esc 取消）。"""
+
+    # 录制状态变化（True=开始录制，False=结束/取消录制），供录制按钮同步文字
+    recording_changed = pyqtSignal(bool)
+
+    IDLE_PLACEHOLDER = "点击“录制”后按下快捷键..."
+    RECORDING_PLACEHOLDER = "请按下快捷键... (Esc 取消)"
+
     def __init__(self, parent=None, allow_no_modifiers=False):
         super().__init__(parent)
         self.setReadOnly(True)
-        self.setPlaceholderText("点击此处并按下快捷键...")
+        self.setPlaceholderText(self.IDLE_PLACEHOLDER)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("点击此处或右侧“录制”按钮后，按下想设置的快捷键")
         self.current_keys = []
         # 是否允许无修饰键的快捷键（本地快捷键允许，全局快捷键通常需要修饰键）
         self.allow_no_modifiers = allow_no_modifiers
+        self._recording = False
+        self._previous_text = ""
+
+    # ---------- 录制状态 ----------
+    def is_recording(self):
+        return self._recording
+
+    def start_recording(self):
+        """进入录制状态，等待用户按下快捷键"""
+        if self._recording:
+            return
+        self._previous_text = self.text()
+        self._recording = True
+        self.clear()
+        self.setPlaceholderText(self.RECORDING_PLACEHOLDER)
+        self.setStyleSheet(
+            "QLineEdit { border: 2px solid #4a90d9; border-radius: 4px;"
+            " background: #eaf4ff; padding: 1px 3px; }"
+        )
+        self.setFocus(Qt.OtherFocusReason)
+        self.recording_changed.emit(True)
+
+    def cancel_recording(self, restore_text=True):
+        """退出录制状态，默认恢复录制前的快捷键"""
+        if not self._recording:
+            return
+        self._recording = False
+        if restore_text:
+            self.setText(self._previous_text)
+        self.setPlaceholderText(self.IDLE_PLACEHOLDER)
+        self.setStyleSheet("")
+        self.recording_changed.emit(False)
+
+    def _finish_recording(self, hotkey_str):
+        """录制成功：写入快捷键并退出录制状态"""
+        self.cancel_recording(restore_text=False)
+        self.setText(hotkey_str)
+
+    # ---------- 事件处理 ----------
+    def mousePressEvent(self, event):
+        super().mousePressEvent(event)
+        if event.button() == Qt.LeftButton:
+            self.start_recording()
+
+    def focusOutEvent(self, event):
+        # 录制过程中失去焦点（例如点了别处）视为取消
+        if self._recording:
+            self.cancel_recording()
+        super().focusOutEvent(event)
+
+    @staticmethod
+    def _key_text(key):
+        """把 Qt 按键码转换为快捷键字符串中的主键名称"""
+        if Qt.Key_A <= key <= Qt.Key_Z:
+            return chr(key)
+        if Qt.Key_0 <= key <= Qt.Key_9:
+            return chr(key)
+
+        special = {
+            Qt.Key_Space: "Space",
+            Qt.Key_Return: "Enter",
+            Qt.Key_Enter: "Enter",
+            Qt.Key_Left: "Left",
+            Qt.Key_Right: "Right",
+            Qt.Key_Up: "Up",
+            Qt.Key_Down: "Down",
+            Qt.Key_Delete: "Delete",
+            Qt.Key_Backspace: "Backspace",
+            Qt.Key_Tab: "Tab",
+            Qt.Key_Home: "Home",
+            Qt.Key_End: "End",
+            Qt.Key_PageUp: "PgUp",
+            Qt.Key_PageDown: "PgDown",
+            Qt.Key_Insert: "Ins",
+        }
+        if key in special:
+            return special[key]
+        if Qt.Key_F1 <= key <= Qt.Key_F12:
+            return "F" + str(key - Qt.Key_F1 + 1)
+        return ""
+
+    @staticmethod
+    def _modifier_texts(modifiers):
+        """把 Qt 修饰键转为快捷键字符串中的修饰键名称（顺序需与解析逻辑一致）"""
+        texts = []
+        if modifiers & Qt.ControlModifier:
+            texts.append("Ctrl")
+        if modifiers & Qt.AltModifier:
+            texts.append("Alt")
+        if modifiers & Qt.ShiftModifier:
+            texts.append("Shift")
+        if modifiers & Qt.MetaModifier:
+            texts.append("Win")
+        return texts
 
     def keyPressEvent(self, event):
-        # 记录按下的键
-        modifiers = []
-        if event.modifiers() & Qt.ControlModifier:
-            modifiers.append("Ctrl")
-        if event.modifiers() & Qt.AltModifier:
-            modifiers.append("Alt")
-        if event.modifiers() & Qt.ShiftModifier:
-            modifiers.append("Shift")
-        if event.modifiers() & Qt.MetaModifier:
-            modifiers.append("Win")
+        if not self._recording:
+            # 未录制时交给父类，保留 Esc 关闭对话框等默认行为
+            super().keyPressEvent(event)
+            return
 
-        # 获取主键
-        key_text = ""
         key = event.key()
+        if key == Qt.Key_Escape:
+            self.cancel_recording()
+            return
 
-        if Qt.Key_A <= key <= Qt.Key_Z:
-            key_text = chr(key)
-        elif Qt.Key_0 <= key <= Qt.Key_9:
-            key_text = chr(key)
-        elif key == Qt.Key_Space:
-            key_text = "Space"
-        elif key == Qt.Key_Return or key == Qt.Key_Enter:
-            key_text = "Enter"
-        elif key == Qt.Key_Left:
-            key_text = "Left"
-        elif key == Qt.Key_Right:
-            key_text = "Right"
-        elif key == Qt.Key_Up:
-            key_text = "Up"
-        elif key == Qt.Key_Down:
-            key_text = "Down"
-        elif key == Qt.Key_Delete:
-            key_text = "Delete"
-        elif key == Qt.Key_Backspace:
-            key_text = "Backspace"
-        elif key == Qt.Key_Tab:
-            key_text = "Tab"
-        elif key == Qt.Key_Escape:
-            key_text = "Escape"
-        elif key == Qt.Key_Home:
-            key_text = "Home"
-        elif key == Qt.Key_End:
-            key_text = "End"
-        elif key == Qt.Key_PageUp:
-            key_text = "PgUp"
-        elif key == Qt.Key_PageDown:
-            key_text = "PgDown"
-        elif key == Qt.Key_Insert:
-            key_text = "Ins"
-        elif Qt.Key_F1 <= key <= Qt.Key_F12:
-            key_text = "F" + str(key - Qt.Key_F1 + 1)
+        key_text = self._key_text(key)
+        if not key_text:
+            # 只按下了修饰键等，继续等待主键
+            return
 
-        # 如果有有效的主键，组合快捷键字符串
-        if key_text:
-            if modifiers:
-                hotkey_str = "+".join(modifiers + [key_text])
-                self.setText(hotkey_str)
-            elif self.allow_no_modifiers:
-                self.setText(key_text)
+        modifiers = self._modifier_texts(event.modifiers())
+        if modifiers:
+            self._finish_recording("+".join(modifiers + [key_text]))
+        elif self.allow_no_modifiers:
+            self._finish_recording(key_text)
+        else:
+            # 全局快捷键必须有修饰键，提示后继续等待
+            self.setPlaceholderText("需包含 Ctrl/Alt/Shift/Win，请重新按下")
+            self.setStyleSheet(
+                "QLineEdit { border: 2px solid #e05252; border-radius: 4px;"
+                " background: #fff0f0; padding: 1px 3px; }"
+            )
 
-        # 不调用父类的keyPressEvent，防止默认处理
+        # 不调用父类的 keyPressEvent，防止按键被默认处理
+
+
+# 屏幕中下部轻量提示窗（toast）
+class ToastWidget(QWidget):
+    """无边框、置顶、不抢焦点的 toast 提示。
+
+    全局快捷键在后台生效时用它给出反馈；连续触发（例如连续调音量）时
+    复用同一个窗口并自动延长显示时间，不会堆叠出多条通知。
+    """
+
+    def __init__(self):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint)
+        # 不激活窗口、不接收鼠标事件，避免打断用户当前操作
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setWindowOpacity(0.0)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        self.frame = QFrame()
+        self.frame.setObjectName("toastFrame")
+        self.frame.setStyleSheet(
+            "QFrame#toastFrame { background: rgba(32, 32, 32, 235);"
+            " border-radius: 10px; border: 1px solid rgba(90, 90, 90, 160); }"
+        )
+        outer.addWidget(self.frame)
+
+        frame_layout = QVBoxLayout(self.frame)
+        frame_layout.setContentsMargins(18, 12, 18, 12)
+        frame_layout.setSpacing(6)
+
+        self.title_label = QLabel()
+        self.title_label.setStyleSheet("color: white; font-size: 15px; font-weight: bold;")
+        frame_layout.addWidget(self.title_label)
+
+        self.detail_label = QLabel()
+        self.detail_label.setWordWrap(True)
+        self.detail_label.setStyleSheet("color: #cfcfcf; font-size: 12px;")
+        self.detail_label.setVisible(False)
+        frame_layout.addWidget(self.detail_label)
+
+        self.volume_bar = QProgressBar()
+        self.volume_bar.setRange(0, 100)
+        self.volume_bar.setTextVisible(False)
+        self.volume_bar.setFixedHeight(6)
+        self.volume_bar.setStyleSheet(
+            "QProgressBar { background: #4a4a4a; border: none; border-radius: 3px; }"
+            "QProgressBar::chunk { background: #4a90d9; border-radius: 3px; }"
+        )
+        self.volume_bar.setVisible(False)
+        frame_layout.addWidget(self.volume_bar)
+
+        self.setMinimumWidth(260)
+        self.setMaximumWidth(420)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self._fade_out)
+
+        self._fade = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade.setDuration(180)
+        self._fade.finished.connect(self._on_fade_finished)
+        self._hide_after_fade = False
+
+    def show_message(self, title, detail=None, volume=None, duration=1600):
+        """显示提示。volume 不为 None 时额外显示音量进度条。"""
+        self._hide_timer.stop()
+        self._fade.stop()
+        self._hide_after_fade = False
+
+        self.title_label.setText(title)
+        if detail:
+            self.detail_label.setText(detail)
+            self.detail_label.setVisible(True)
+        else:
+            self.detail_label.setVisible(False)
+
+        if volume is None:
+            self.volume_bar.setVisible(False)
+        else:
+            self.volume_bar.setValue(max(0, min(100, int(volume))))
+            self.volume_bar.setVisible(True)
+
+        self.adjustSize()
+        self._move_to_center_bottom()
+        self.show()
+        self.raise_()
+
+        # 淡入；若上一次还没淡出完，直接拉回不透明
+        if self.windowOpacity() < 1.0:
+            self._fade.setStartValue(self.windowOpacity())
+            self._fade.setEndValue(1.0)
+            self._fade.start()
+        else:
+            self.setWindowOpacity(1.0)
+
+        self._hide_timer.start(duration)
+
+    def _move_to_center_bottom(self):
+        """放到鼠标所在屏幕的中下部（水平居中，避开任务栏）"""
+        screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+        if not screen:
+            return
+        geo = screen.availableGeometry()
+        # 水平居中
+        x = geo.center().x() - self.width() // 2
+        # 垂直方向落在屏幕高度约 80% 的位置（偏下）
+        y = geo.top() + int(geo.height() * 0.80)
+        y = min(y, geo.bottom() - self.height() - 40)
+        self.move(max(geo.left(), x), max(geo.top(), y))
+
+    def _fade_out(self):
+        if not self.isVisible():
+            return
+        self._fade.stop()
+        self._hide_after_fade = True
+        self._fade.setStartValue(self.windowOpacity())
+        self._fade.setEndValue(0.0)
+        self._fade.start()
+
+    def _on_fade_finished(self):
+        if self._hide_after_fade:
+            self.hide()
+            self._hide_after_fade = False
 
 
 # 自定义搜索框，支持方向键导航
@@ -523,6 +762,7 @@ class ShortcutSettingsDialog(QDialog):
         self.global_definitions = global_definitions or []
         self.local_edits = {}   # key -> HotkeyLineEdit
         self.global_edits = {}  # key -> HotkeyLineEdit
+        self.all_edits = []     # 所有录制输入框，保证同一时间只有一个在录制
 
         # key -> 显示标签，用于在错误提示里指出具体是哪个动作冲突
         self.local_labels = {key: label for key, label, _, _ in local_definitions}
@@ -550,10 +790,10 @@ class ShortcutSettingsDialog(QDialog):
         local_form_container.setLayout(local_form_layout)
 
         for key, label, default, _callback in local_definitions:
-            edit = HotkeyLineEdit(allow_no_modifiers=True)
-            edit.setText(current_local_values.get(key, default))
-            self.local_edits[key] = edit
-            local_form_layout.addRow(label + ":", edit)
+            row = self._create_hotkey_row(
+                key, default, current_local_values, True, self.local_edits
+            )
+            local_form_layout.addRow(label + ":", row)
 
         local_scroll.setWidget(local_form_container)
         local_page_layout.addWidget(local_scroll)
@@ -573,10 +813,10 @@ class ShortcutSettingsDialog(QDialog):
 
             global_form_layout = QFormLayout()
             for key, label, default in self.global_definitions:
-                edit = HotkeyLineEdit(allow_no_modifiers=False)
-                edit.setText((current_global_values or {}).get(key, default))
-                self.global_edits[key] = edit
-                global_form_layout.addRow(label + ":", edit)
+                row = self._create_hotkey_row(
+                    key, default, current_global_values or {}, False, self.global_edits
+                )
+                global_form_layout.addRow(label + ":", row)
 
             global_page_layout.addLayout(global_form_layout)
             global_page_layout.addStretch()
@@ -587,8 +827,9 @@ class ShortcutSettingsDialog(QDialog):
 
         # 帮助说明
         help_label = QLabel(
-            "使用方法: 点击输入框，按下想要设置的快捷键。\n"
-            "本地快捷键支持单键，全局快捷键必须包含 Ctrl/Alt/Shift/Win 等修饰键。"
+            "使用方法: 点击“录制”按钮（或直接点击输入框），然后按下想要设置的快捷键；按 Esc 取消录制。\n"
+            "本地快捷键支持单键，全局快捷键必须包含 Ctrl/Alt/Shift/Win 等修饰键。\n"
+            "录制期间原有快捷键会临时禁用，保存或取消后自动恢复。"
         )
         help_label.setStyleSheet("color: gray; font-size: 10px;")
         help_label.setWordWrap(True)
@@ -601,6 +842,40 @@ class ShortcutSettingsDialog(QDialog):
         layout.addWidget(button_box)
 
         self.setLayout(layout)
+
+    def _create_hotkey_row(self, key, default, current_values, allow_no_modifiers, edits_dict):
+        """创建“输入框 + 录制按钮”的组合行，返回行控件"""
+        edit = HotkeyLineEdit(allow_no_modifiers=allow_no_modifiers)
+        edit.setText(current_values.get(key, default))
+        edits_dict[key] = edit
+        self.all_edits.append(edit)
+
+        record_btn = QPushButton("录制")
+        record_btn.setFixedWidth(64)
+        record_btn.setToolTip("点击后按下想设置的快捷键组合，按 Esc 取消")
+        record_btn.clicked.connect(lambda _checked=False, e=edit: e.start_recording())
+        edit.recording_changed.connect(
+            lambda active, e=edit, b=record_btn: self._on_recording_changed(e, b, active)
+        )
+
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.addWidget(edit)
+        row_layout.addWidget(record_btn)
+        return row
+
+    def _on_recording_changed(self, edit, button, active):
+        """同步录制按钮的文字，并确保同一时间只有一个输入框在录制"""
+        if active:
+            for other in self.all_edits:
+                if other is not edit and other.is_recording():
+                    other.cancel_recording()
+            button.setText("录制中")
+            button.setStyleSheet("color: #c0392b; font-weight: bold;")
+        else:
+            button.setText("录制")
+            button.setStyleSheet("")
 
     def _validate(self, edits, labels, group_name):
         """校验单组（本地或全局）：不能为空，不能重复。
@@ -636,6 +911,11 @@ class ShortcutSettingsDialog(QDialog):
         return values
 
     def accept(self):
+        # 仍在录制中的输入框先取消，恢复原本的快捷键再进行校验
+        for edit in self.all_edits:
+            if edit.is_recording():
+                edit.cancel_recording()
+
         local_values = self._validate(self.local_edits, self.local_labels, "本地快捷键")
         if local_values is None:
             return
@@ -747,6 +1027,7 @@ class MusicPlayer(QMainWindow):
         # 全局快捷键进程管理器
         self.global_hotkey_process = None
         self.hotkey_failed_shown = False  # 防止重复弹出对话框
+        self._suspend_hotkey_actions = False  # 快捷键设置期间暂停热键动作
         if GLOBAL_HOTKEY_AVAILABLE:
             self.global_hotkey_process = GlobalHotkeyProcess()
             
@@ -755,7 +1036,9 @@ class MusicPlayer(QMainWindow):
                 'show_window': self.settings.value("global_show_key", "Ctrl+Alt+Shift+M", type=str),
                 'toggle_play': self.settings.value("global_play_key", "Ctrl+Alt+Shift+P", type=str),
                 'previous_song': self.settings.value("global_prev_key", "Ctrl+Alt+Shift+Left", type=str),
-                'next_song': self.settings.value("global_next_key", "Ctrl+Alt+Shift+Right", type=str)
+                'next_song': self.settings.value("global_next_key", "Ctrl+Alt+Shift+Right", type=str),
+                'volume_up': self.settings.value("global_volume_up_key", "Ctrl+Alt+Shift+Up", type=str),
+                'volume_down': self.settings.value("global_volume_down_key", "Ctrl+Alt+Shift+Down", type=str)
             }
             self.global_hotkey_process.hotkeys = hotkeys
         
@@ -793,9 +1076,18 @@ class MusicPlayer(QMainWindow):
 
     def start_global_hotkey_process(self):
         """延迟启动全局快捷键进程"""
-        if self.global_hotkey_process:
-            self.global_hotkey_process.start()
-            # 启动事件监听定时器
+        if not self.global_hotkey_process:
+            return
+
+        # 快捷键设置对话框打开期间不要启动热键进程，
+        # 否则系统级热键会抢走录制中的按键（稍后重试）
+        if self._suspend_hotkey_actions:
+            QTimer.singleShot(500, self.start_global_hotkey_process)
+            return
+
+        self.global_hotkey_process.start()
+        # 启动事件监听定时器（避免重复创建）
+        if not hasattr(self, 'hotkey_event_timer'):
             self.hotkey_event_timer = QTimer()
             self.hotkey_event_timer.timeout.connect(self.check_hotkey_events)
             self.hotkey_event_timer.start(50)  # 每50ms检查一次事件
@@ -826,6 +1118,11 @@ class MusicPlayer(QMainWindow):
         except Exception as e:
             return
 
+        # 快捷键设置对话框打开期间，事件已被取出并直接丢弃，
+        # 避免录制快捷键时触发旧快捷键对应的动作
+        if self._suspend_hotkey_actions:
+            return
+
         for event in events:
             # 处理元组事件（如热键注册失败通知）
             if isinstance(event, tuple):
@@ -841,10 +1138,17 @@ class MusicPlayer(QMainWindow):
                 self.show_window()
             elif event == 'toggle_play':
                 self.toggle_play()
+                self._toast_playback_state()
             elif event == 'previous_song':
                 self.previous_song()
+                self.show_toast("上一曲", self._current_song_text())
             elif event == 'next_song':
                 self.next_song()
+                self.show_toast("下一曲", self._current_song_text())
+            elif event == 'volume_up':
+                self.global_volume_up()
+            elif event == 'volume_down':
+                self.global_volume_down()
 
     def show_hotkey_failed_dialog(self, failed_items=None):
         """显示热键注册失败对话框，列出具体被占用的快捷键。
@@ -1093,6 +1397,14 @@ class MusicPlayer(QMainWindow):
             next_action.triggered.connect(self.next_song)
             tray_menu.addAction(next_action)
 
+            volume_up_action = QAction("音量 +", self)
+            volume_up_action.triggered.connect(self.global_volume_up)
+            tray_menu.addAction(volume_up_action)
+
+            volume_down_action = QAction("音量 -", self)
+            volume_down_action.triggered.connect(self.global_volume_down)
+            tray_menu.addAction(volume_down_action)
+
             tray_menu.addSeparator()
 
             restart_action = QAction("重启 (&R)", self)
@@ -1137,6 +1449,8 @@ class MusicPlayer(QMainWindow):
         ("toggle_play",   "播放/暂停", "Ctrl+Alt+Shift+P"),
         ("previous_song", "上一曲",    "Ctrl+Alt+Shift+Left"),
         ("next_song",     "下一曲",    "Ctrl+Alt+Shift+Right"),
+        ("volume_up",     "音量增加",  "Ctrl+Alt+Shift+Up"),
+        ("volume_down",   "音量减少",  "Ctrl+Alt+Shift+Down"),
     ]
 
     # 全局快捷键 key 到 QSettings 字段名的映射
@@ -1145,6 +1459,8 @@ class MusicPlayer(QMainWindow):
         "toggle_play":   "global_play_key",
         "previous_song": "global_prev_key",
         "next_song":     "global_next_key",
+        "volume_up":     "global_volume_up_key",
+        "volume_down":   "global_volume_down_key",
     }
 
     def _load_local_shortcut_values(self):
@@ -1175,6 +1491,11 @@ class MusicPlayer(QMainWindow):
             if shortcut and key in values:
                 shortcut.setKey(QKeySequence(values[key]))
 
+    def _set_local_shortcuts_enabled(self, enabled):
+        """临时启用/禁用所有本地快捷键（录制快捷键时避免触发旧动作）"""
+        for shortcut in getattr(self, 'local_shortcuts', {}).values():
+            shortcut.setEnabled(enabled)
+
     def show_shortcut_settings(self):
         """显示统一的快捷键设置对话框（包含本地和全局两个分页）"""
         current_local_values = {
@@ -1194,22 +1515,46 @@ class MusicPlayer(QMainWindow):
             global_definitions, current_global_values, self
         )
 
-        if dialog.exec_() == QDialog.Accepted:
-            # 应用并持久化本地快捷键
-            self.apply_local_shortcuts(dialog.local_values)
-            for key, v in dialog.local_values.items():
-                self.settings.setValue(f"local_shortcut_{key}", v)
+        # 录制期间必须“静音”所有已有快捷键：
+        # 1. 禁用本地 QShortcut，防止按下旧组合键时执行对应动作
+        # 2. 暂停全局热键进程，防止系统级热键被触发
+        # 3. 用 _suspend_hotkey_actions 丢弃暂停命令生效前残留的事件
+        self._suspend_hotkey_actions = True
+        self._set_local_shortcuts_enabled(False)
+        if self.global_hotkey_process:
+            self.global_hotkey_process.pause()
 
-            # 应用并持久化全局快捷键
-            if dialog.global_values is not None and self.global_hotkey_process:
-                self.global_hotkey_process.update_hotkeys(dialog.global_values)
-                for key, v in dialog.global_values.items():
-                    settings_key = self.GLOBAL_HOTKEY_SETTINGS_KEYS.get(key)
-                    if settings_key:
-                        self.settings.setValue(settings_key, v)
-                # 重置失败提示标记，以便下次注册失败时仍可弹窗
-                self.hotkey_failed_shown = False
+        accepted = False
+        try:
+            accepted = dialog.exec_() == QDialog.Accepted
+            if accepted:
+                # 应用并持久化本地快捷键
+                self.apply_local_shortcuts(dialog.local_values)
+                for key, v in dialog.local_values.items():
+                    self.settings.setValue(f"local_shortcut_{key}", v)
 
+                # 应用并持久化全局快捷键（暂停状态下只更新值，
+                # resume 后再统一注册，避免中间过程误触发）
+                if dialog.global_values is not None and self.global_hotkey_process:
+                    self.global_hotkey_process.update_hotkeys(dialog.global_values)
+                    for key, v in dialog.global_values.items():
+                        settings_key = self.GLOBAL_HOTKEY_SETTINGS_KEYS.get(key)
+                        if settings_key:
+                            self.settings.setValue(settings_key, v)
+                    # 重置失败提示标记，以便下次注册失败时仍可弹窗
+                    self.hotkey_failed_shown = False
+        finally:
+            self._suspend_hotkey_actions = False
+            if self.global_hotkey_process:
+                # 丢弃设置期间可能残留的全局热键事件，避免关闭对话框后误执行
+                try:
+                    self.global_hotkey_process.get_events()
+                except Exception:
+                    pass
+                self.global_hotkey_process.resume()
+            self._set_local_shortcuts_enabled(True)
+
+        if accepted:
             QMessageBox.information(self, "设置成功", "快捷键已更新。")
 
     def connect_signals(self):
@@ -1571,6 +1916,42 @@ class MusicPlayer(QMainWindow):
         current_volume = self.volume_slider.value()
         new_volume = max(0, current_volume - 10)
         self.volume_slider.setValue(new_volume)
+
+    # ---------- 全局音量 / toast 提示 ----------
+    def global_volume_up(self):
+        """全局音量增加（快捷键、托盘菜单共用）"""
+        self.volume_up()
+        self.show_volume_toast()
+
+    def global_volume_down(self):
+        """全局音量减少（快捷键、托盘菜单共用）"""
+        self.volume_down()
+        self.show_volume_toast()
+
+    def show_volume_toast(self):
+        """显示当前音量 toast"""
+        if self.volume <= 0:
+            self.show_toast("静音", volume=0)
+        else:
+            self.show_toast(f"音量 {self.volume}%", volume=self.volume)
+
+    def _current_song_text(self):
+        """当前歌曲显示文本；没有歌曲时返回空串"""
+        text = self.current_song_label.text()
+        return "" if text == "没有正在播放的歌曲" else text
+
+    def _toast_playback_state(self):
+        """播放/暂停后的 toast"""
+        self.show_toast(
+            "正在播放" if self.is_playing else "已暂停",
+            self._current_song_text()
+        )
+
+    def show_toast(self, title, detail=None, volume=None):
+        """显示屏幕中下部的 toast（全局快捷键在后台生效时给出反馈）"""
+        if getattr(self, 'toast', None) is None:
+            self.toast = ToastWidget()
+        self.toast.show_message(title, detail, volume)
 
     def seek_backward(self):
         """后退5秒"""
