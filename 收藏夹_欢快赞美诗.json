@@ -1,0 +1,21 @@
+{
+  "name": "欢快赞美诗",
+  "created_at": "2026-11-20 16:59:17",
+  "updated_at": "2026-11-20 17:06:45",
+  "songs": [
+    {
+      "path": "D:/files/Audio/全/歌中雅歌.mp3",
+      "title": "歌中雅歌.mp3",
+      "artist": "未知艺术家",
+      "album": "未知专辑",
+      "duration": 70
+    },
+    {
+      "path": "D:/files/Audio/全/不变的爱.mp3",
+      "title": "不变的爱.mp3",
+      "artist": "未知艺术家",
+      "album": "未知专辑",
+      "duration": 241
+    }
+  ]
+}

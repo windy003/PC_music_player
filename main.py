@@ -73,7 +73,8 @@ class GlobalHotkeyProcess:
             'previous_song': 'Ctrl+Alt+Shift+Left',
             'next_song': 'Ctrl+Alt+Shift+Right',
             'volume_up': 'Ctrl+Alt+Shift+Up',
-            'volume_down': 'Ctrl+Alt+Shift+Down'
+            'volume_down': 'Ctrl+Alt+Shift+Down',
+            'add_to_collection': 'Ctrl+Alt+Shift+F'
         }
     
     def start(self, hotkeys=None):
@@ -287,7 +288,8 @@ class GlobalHotkeyProcess:
                 'previous_song': 3,
                 'next_song': 4,
                 'volume_up': 5,
-                'volume_down': 6
+                'volume_down': 6,
+                'add_to_collection': 7
             }
 
             success_count = 0
@@ -389,6 +391,8 @@ class GlobalHotkeyProcess:
                                 event_queue.put('volume_up')
                             elif hotkey_id == 6:
                                 event_queue.put('volume_down')
+                            elif hotkey_id == 7:
+                                event_queue.put('add_to_collection')
                     except Exception:
                         pass
 
@@ -931,6 +935,256 @@ class ShortcutSettingsDialog(QDialog):
         super().accept()
 
 
+# 收藏夹文件命名规则：程序根目录下的 “收藏夹_<名称>.json”
+COLLECTION_FILE_PREFIX = "收藏夹_"
+COLLECTION_FILE_SUFFIX = ".json"
+
+
+class CollectionManagerDialog(QDialog):
+    """收藏夹管理对话框：列出根目录下的所有收藏夹，可新建、打开、重命名和删除。"""
+
+    def __init__(self, player, parent=None):
+        super().__init__(parent or player)
+        self.player = player
+        self.setWindowTitle("收藏夹")
+        self.setModal(True)
+        if parent:
+            self.setWindowIcon(parent.windowIcon())
+
+        screen = self.screen() if hasattr(self, 'screen') else None
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        if screen:
+            available = screen.availableGeometry()
+            width = min(520, available.width() - 40)
+            height = min(520, available.height() - 80)
+        else:
+            width, height = 520, 520
+        self.resize(width, height)
+
+        layout = QVBoxLayout(self)
+
+        hint = QLabel("每个收藏夹是程序根目录下的一个 JSON 文件。双击条目可直接打开。")
+        hint.setStyleSheet("color: gray; font-size: 11px;")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.list_widget = QListWidget()
+        self.list_widget.itemDoubleClicked.connect(lambda _item: self.open_selected())
+        layout.addWidget(self.list_widget)
+
+        button_layout = QHBoxLayout()
+
+        self.new_btn = QPushButton("新建")
+        self.new_btn.setToolTip("新建一个空收藏夹，之后可在播放列表中右键歌曲加入")
+        self.new_btn.clicked.connect(self.create_new)
+        button_layout.addWidget(self.new_btn)
+
+        self.open_btn = QPushButton("打开")
+        self.open_btn.setToolTip("把收藏夹里的歌曲载入播放列表")
+        self.open_btn.clicked.connect(self.open_selected)
+        button_layout.addWidget(self.open_btn)
+
+        self.rename_btn = QPushButton("重命名")
+        self.rename_btn.clicked.connect(self.rename_selected)
+        button_layout.addWidget(self.rename_btn)
+
+        self.delete_btn = QPushButton("删除")
+        self.delete_btn.clicked.connect(self.delete_selected)
+        button_layout.addWidget(self.delete_btn)
+
+        button_layout.addStretch()
+
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.reject)
+        button_layout.addWidget(close_btn)
+
+        layout.addLayout(button_layout)
+
+        self.refresh()
+
+    def refresh(self):
+        """重新扫描收藏夹并刷新列表"""
+        self.list_widget.clear()
+        collections = self.player.list_collections()
+
+        if not collections:
+            placeholder = QListWidgetItem("还没有收藏夹，点击“新建”创建一个吧")
+            placeholder.setFlags(Qt.NoItemFlags)
+            self.list_widget.addItem(placeholder)
+            self.open_btn.setEnabled(False)
+            self.rename_btn.setEnabled(False)
+            self.delete_btn.setEnabled(False)
+            return
+
+        self.open_btn.setEnabled(True)
+        self.rename_btn.setEnabled(True)
+        self.delete_btn.setEnabled(True)
+
+        for display_name, path in collections:
+            data = self.player.read_collection(path) or {}
+            song_count = len(data.get('songs') or [])
+            item = QListWidgetItem(f"{display_name}  ({song_count} 首)")
+            item.setData(Qt.UserRole, path)
+            item.setToolTip(path)
+            self.list_widget.addItem(item)
+
+        self.list_widget.setCurrentRow(0)
+
+    def _selected_path(self):
+        item = self.list_widget.currentItem()
+        if item is None:
+            return None
+        return item.data(Qt.UserRole)
+
+    def open_selected(self):
+        path = self._selected_path()
+        if not path:
+            return
+        if self.player.open_collection(path):
+            self.accept()
+
+    def create_new(self):
+        # 新建的收藏夹是空的，歌曲通过播放列表右键菜单手动加入
+        if self.player.create_collection_interactive():
+            self.refresh()
+
+    def rename_selected(self):
+        path = self._selected_path()
+        if not path:
+            return
+        data = self.player.read_collection(path) or {}
+        old_name = data.get('name') or os.path.splitext(os.path.basename(path))[0]
+        new_name, ok = QInputDialog.getText(
+            self, "重命名收藏夹", "新的收藏夹名称:", QLineEdit.Normal, old_name
+        )
+        if ok and self.player.rename_collection(path, new_name):
+            self.refresh()
+
+    def delete_selected(self):
+        path = self._selected_path()
+        if path and self.player.delete_collection(path):
+            self.refresh()
+
+
+class AddToCollectionDialog(QDialog):
+    """把当前播放的歌曲加入收藏夹的选择界面。
+
+    由全局快捷键唤起，所以不依赖主窗口是否可见：主窗口隐藏到托盘时
+    也能作为独立顶层窗口弹出。
+    """
+
+    def __init__(self, player, song, parent=None):
+        super().__init__(parent)
+        self.player = player
+        self.song = song
+        self.setWindowTitle("收藏当前歌曲")
+        self.setModal(True)
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        self.setWindowIcon(player.windowIcon())
+
+        screen = QApplication.primaryScreen()
+        if screen:
+            available = screen.availableGeometry()
+            width = min(460, available.width() - 40)
+            height = min(420, available.height() - 80)
+        else:
+            width, height = 460, 420
+        self.resize(width, height)
+
+        layout = QVBoxLayout(self)
+
+        title = QLabel("将当前歌曲加入收藏夹")
+        title.setStyleSheet("font-size: 14px; font-weight: bold;")
+        layout.addWidget(title)
+
+        display_name = song.get('display_name') or (
+            f"{song.get('title', os.path.basename(song.get('path', '')))}"
+            f" - {song.get('artist', '未知艺术家')}"
+        )
+        song_label = QLabel(display_name)
+        song_label.setWordWrap(True)
+        song_label.setStyleSheet("color: #4a90d9; padding: 2px 0 6px 0;")
+        layout.addWidget(song_label)
+
+        hint = QLabel("选择要加入的收藏夹，双击可直接加入。")
+        hint.setStyleSheet("color: gray; font-size: 11px;")
+        layout.addWidget(hint)
+
+        self.list_widget = QListWidget()
+        self.list_widget.itemDoubleClicked.connect(lambda _item: self.add_selected())
+        layout.addWidget(self.list_widget, 1)
+
+        button_layout = QHBoxLayout()
+
+        self.new_btn = QPushButton("新建收藏夹并添加")
+        self.new_btn.clicked.connect(self.create_and_add)
+        button_layout.addWidget(self.new_btn)
+
+        button_layout.addStretch()
+
+        cancel_btn = QPushButton("取消")
+        cancel_btn.clicked.connect(self.reject)
+        button_layout.addWidget(cancel_btn)
+
+        self.add_btn = QPushButton("加入")
+        self.add_btn.setDefault(True)
+        self.add_btn.clicked.connect(self.add_selected)
+        button_layout.addWidget(self.add_btn)
+
+        layout.addLayout(button_layout)
+
+        self.refresh()
+
+    def refresh(self):
+        """刷新收藏夹列表"""
+        self.list_widget.clear()
+        collections = self.player.list_collections()
+
+        if not collections:
+            placeholder = QListWidgetItem("还没有收藏夹，点击“新建收藏夹并添加”创建一个")
+            placeholder.setFlags(Qt.NoItemFlags)
+            self.list_widget.addItem(placeholder)
+            self.add_btn.setEnabled(False)
+            return
+
+        self.add_btn.setEnabled(True)
+        for display_name, path in collections:
+            data = self.player.read_collection(path) or {}
+            song_count = len(data.get('songs') or [])
+            item = QListWidgetItem(f"{display_name}  ({song_count} 首)")
+            item.setData(Qt.UserRole, path)
+            item.setToolTip(path)
+            self.list_widget.addItem(item)
+
+        self.list_widget.setCurrentRow(0)
+
+    def _selected_path(self):
+        item = self.list_widget.currentItem()
+        if item is None:
+            return None
+        return item.data(Qt.UserRole)
+
+    def add_selected(self):
+        path = self._selected_path()
+        if not path:
+            return
+        # 重复添加时 add_songs_to_collection 会用 toast 提示“已在收藏夹中”
+        self.player.add_songs_to_collection(path, [self.song])
+        self.accept()
+
+    def create_and_add(self):
+        path = self.player.create_collection_interactive([self.song])
+        if path:
+            self.accept()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 全局快捷键在后台触发时，确保对话框出现在最前面
+        self.raise_()
+        self.activateWindow()
+
+
 class MusicPlayer(QMainWindow):
     # 播放模式（数值与 mode_combo 的下标一致）
     PLAY_MODE_REPEAT = 0     # 智能单曲循环
@@ -1004,6 +1258,9 @@ class MusicPlayer(QMainWindow):
         # 当前打开的文件夹路径（用于刷新功能）
         self.current_folder_path = ""
 
+        # 当前查看的收藏夹文件路径（列表变化时同步写回该 JSON 文件）
+        self.current_collection_path = ""
+
         # 播放历史记录（顺序/单曲循环模式下的上一曲功能）
         self.play_history = []
         self.history_index = -1
@@ -1020,6 +1277,8 @@ class MusicPlayer(QMainWindow):
             app_dir = os.path.dirname(sys.executable)
         else:
             app_dir = os.path.dirname(os.path.abspath(__file__))
+        # 程序所在目录：settings.ini 与收藏夹 JSON 文件都放在这里
+        self.app_dir = app_dir
         settings_path = os.path.join(app_dir, "settings.ini")
         self.settings = QSettings(settings_path, QSettings.IniFormat)
         self.settings.setIniCodec("UTF-8")
@@ -1038,7 +1297,10 @@ class MusicPlayer(QMainWindow):
                 'previous_song': self.settings.value("global_prev_key", "Ctrl+Alt+Shift+Left", type=str),
                 'next_song': self.settings.value("global_next_key", "Ctrl+Alt+Shift+Right", type=str),
                 'volume_up': self.settings.value("global_volume_up_key", "Ctrl+Alt+Shift+Up", type=str),
-                'volume_down': self.settings.value("global_volume_down_key", "Ctrl+Alt+Shift+Down", type=str)
+                'volume_down': self.settings.value("global_volume_down_key", "Ctrl+Alt+Shift+Down", type=str),
+                'add_to_collection': self.settings.value(
+                    "global_favorite_key", "Ctrl+Alt+Shift+F", type=str
+                )
             }
             self.global_hotkey_process.hotkeys = hotkeys
         
@@ -1149,6 +1411,8 @@ class MusicPlayer(QMainWindow):
                 self.global_volume_up()
             elif event == 'volume_down':
                 self.global_volume_down()
+            elif event == 'add_to_collection':
+                self.show_add_to_collection_dialog()
 
     def show_hotkey_failed_dialog(self, failed_items=None):
         """显示热键注册失败对话框，列出具体被占用的快捷键。
@@ -1213,6 +1477,14 @@ class MusicPlayer(QMainWindow):
         self.clear_all_btn.clicked.connect(self.clear_playlist_and_settings)
         self.clear_all_btn.setToolTip("清空播放列表并删除保存的记录")
         top_layout.addWidget(self.clear_all_btn)
+
+        # 收藏夹按钮
+        self.collection_btn = QPushButton("收藏夹")
+        self.collection_btn.clicked.connect(self.show_collections)
+        self.collection_btn.setToolTip(
+            "新建、打开或管理收藏夹\n每个收藏夹是程序根目录下的一个 JSON 文件"
+        )
+        top_layout.addWidget(self.collection_btn)
 
         # 播放模式选择
         mode_label = QLabel("播放模式 (Alt+M/L):")
@@ -1297,7 +1569,7 @@ class MusicPlayer(QMainWindow):
         left_layout.addWidget(self.playlist_widget)
         
         # 播放列表快捷键提示
-        playlist_hint_label = QLabel("提示: ↓(从搜索框进入) Enter(播放) Alt+G(定位正在播放) Ctrl+R(重命名) Delete(删除) 双击播放")
+        playlist_hint_label = QLabel("提示: ↓(从搜索框进入) Enter(播放) Alt+G(定位) Ctrl+R(重命名) Delete(删除) 双击播放 右键→添加到收藏夹")
         playlist_hint_label.setStyleSheet("color: gray; font-size: 10px;")
         playlist_hint_label.setAlignment(Qt.AlignCenter)
         left_layout.addWidget(playlist_hint_label)
@@ -1451,6 +1723,7 @@ class MusicPlayer(QMainWindow):
         ("next_song",     "下一曲",    "Ctrl+Alt+Shift+Right"),
         ("volume_up",     "音量增加",  "Ctrl+Alt+Shift+Up"),
         ("volume_down",   "音量减少",  "Ctrl+Alt+Shift+Down"),
+        ("add_to_collection", "加入收藏夹", "Ctrl+Alt+Shift+F"),
     ]
 
     # 全局快捷键 key 到 QSettings 字段名的映射
@@ -1461,6 +1734,7 @@ class MusicPlayer(QMainWindow):
         "next_song":     "global_next_key",
         "volume_up":     "global_volume_up_key",
         "volume_down":   "global_volume_down_key",
+        "add_to_collection": "global_favorite_key",
     }
 
     def _load_local_shortcut_values(self):
@@ -1649,6 +1923,373 @@ class MusicPlayer(QMainWindow):
         self._update_folder_label(self.current_folder_path, len(file_paths))
         self.save_playlist()
 
+    # ==================== 收藏夹（根目录下的 JSON 文件） ====================
+
+    def show_collections(self):
+        """打开收藏夹管理对话框"""
+        dialog = CollectionManagerDialog(self, self)
+        dialog.exec_()
+
+    def show_add_to_collection_dialog(self):
+        """全局快捷键：打开把当前播放歌曲加入收藏夹的界面"""
+        # 对话框已打开时忽略重复触发（例如连续按快捷键）
+        if getattr(self, '_add_collection_dialog_open', False):
+            return
+
+        if not (0 <= self.current_index < len(self.song_list)):
+            self.show_toast("没有正在播放的歌曲", "请先播放一首歌曲")
+            return
+
+        song = self.song_list[self.current_index]
+        self._add_collection_dialog_open = True
+        try:
+            # 主窗口隐藏到托盘时使用独立的顶层对话框，确保能正常显示
+            parent = self if self.isVisible() and not self.isMinimized() else None
+            dialog = AddToCollectionDialog(self, song, parent)
+            dialog.exec_()
+        finally:
+            self._add_collection_dialog_open = False
+
+    def _collection_file_path(self, name):
+        """由收藏夹名称得到根目录下的 JSON 文件路径"""
+        return os.path.join(
+            self.app_dir, f"{COLLECTION_FILE_PREFIX}{name}{COLLECTION_FILE_SUFFIX}"
+        )
+
+    @staticmethod
+    def _sanitize_collection_name(name):
+        """去掉文件名中不允许的字符，返回可用的收藏夹名称"""
+        if not name:
+            return ""
+        name = name.strip()
+        for ch in '<>:"/\\|?*':
+            name = name.replace(ch, '_')
+        # Windows 不允许文件名以空格或点结尾
+        name = name.strip(' .')
+        # 限制长度，避免生成超长文件名
+        return name[:80]
+
+    @staticmethod
+    def _path_key(path):
+        """用于比较歌曲路径的规范化键（忽略大小写和斜杠差异）"""
+        return os.path.normcase(os.path.normpath(path))
+
+    @staticmethod
+    def _collection_song_dict(song):
+        """复制歌曲信息并统一路径分隔符，便于写入 JSON"""
+        data = dict(song)
+        if data.get('path'):
+            data['path'] = data['path'].replace('\\', '/')
+        return data
+
+    @staticmethod
+    def read_collection(path):
+        """读取收藏夹 JSON 文件，格式错误时返回 None。
+
+        兼容两种格式：{"name": ..., "songs": [...]} 或直接一个歌曲数组。
+        """
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+
+        if isinstance(data, list):
+            file_name = os.path.splitext(os.path.basename(path))[0]
+            if file_name.startswith(COLLECTION_FILE_PREFIX):
+                file_name = file_name[len(COLLECTION_FILE_PREFIX):]
+            data = {'name': file_name, 'songs': data}
+
+        if not isinstance(data, dict):
+            return None
+        if not isinstance(data.get('songs'), list):
+            data['songs'] = []
+        return data
+
+    def write_collection(self, path, name, songs):
+        """把歌曲列表写入收藏夹 JSON 文件，成功返回 True"""
+        existing = self.read_collection(path) or {}
+        payload = {
+            'name': name,
+            'created_at': existing.get('created_at') or time.strftime('%Y-%m-%d %H:%M:%S'),
+            'updated_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'songs': [self._collection_song_dict(song) for song in songs],
+        }
+        try:
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            return True
+        except OSError as e:
+            QMessageBox.warning(self, "保存失败", f"无法写入收藏夹文件：\n{e}")
+            return False
+
+    def list_collections(self):
+        """列出所有收藏夹，返回 [(显示名称, 文件路径), ...]，最近更新的在前"""
+        try:
+            file_names = os.listdir(self.app_dir)
+        except OSError:
+            return []
+
+        collections = []
+        for file_name in file_names:
+            if not (file_name.startswith(COLLECTION_FILE_PREFIX)
+                    and file_name.endswith(COLLECTION_FILE_SUFFIX)):
+                continue
+            path = os.path.join(self.app_dir, file_name)
+            data = self.read_collection(path)
+            if data is None:
+                # 无法解析的 JSON 不当作收藏夹，避免误删用户文件
+                continue
+            name = data.get('name') or file_name[
+                len(COLLECTION_FILE_PREFIX):-len(COLLECTION_FILE_SUFFIX)
+            ]
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                mtime = 0
+            collections.append((name, path, mtime))
+
+        collections.sort(key=lambda item: item[2], reverse=True)
+        return [(name, path) for name, path, _mtime in collections]
+
+    def create_collection(self, name, songs=None):
+        """新建收藏夹，返回文件路径；取消或失败时返回 None。
+
+        :param songs: 初始歌曲列表（可为 None）
+        """
+        safe_name = self._sanitize_collection_name(name)
+        if not safe_name:
+            QMessageBox.warning(
+                self, "新建收藏夹", "收藏夹名称不能为空，也不能只包含特殊字符。"
+            )
+            return None
+
+        path = self._collection_file_path(safe_name)
+        if os.path.exists(path):
+            reply = QMessageBox.question(
+                self, "收藏夹已存在",
+                f"收藏夹“{safe_name}”已存在，是否覆盖？（原有内容将被替换）",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            )
+            if reply != QMessageBox.Yes:
+                return None
+
+        if not self.write_collection(path, safe_name, songs or []):
+            return None
+        return path
+
+    def create_collection_interactive(self, songs=None):
+        """弹窗输入名称后新建收藏夹，返回文件路径或 None"""
+        name, ok = QInputDialog.getText(self, "新建收藏夹", "请输入收藏夹名称：")
+        if not ok:
+            return None
+        return self.create_collection(name, songs)
+
+    def add_songs_to_collection(self, path, songs):
+        """把歌曲添加到指定收藏夹（按路径去重），返回是否新增了歌曲"""
+        data = self.read_collection(path)
+        if data is None:
+            QMessageBox.warning(
+                self, "收藏夹", "无法读取该收藏夹文件，可能已被删除或格式不正确。"
+            )
+            return False
+
+        existing_paths = {
+            self._path_key(song['path'])
+            for song in data.get('songs', [])
+            if isinstance(song, dict) and song.get('path')
+        }
+
+        added = []
+        for song in songs:
+            song_path = song.get('path')
+            if not song_path:
+                continue
+            key = self._path_key(song_path)
+            if key in existing_paths:
+                continue
+            existing_paths.add(key)
+            added.append(song)
+
+        name = data.get('name') or os.path.splitext(os.path.basename(path))[0]
+        if not added:
+            self.show_toast("已在收藏夹中", f"{name} · 没有新增歌曲")
+            return False
+
+        if not self.write_collection(path, name, data['songs'] + added):
+            return False
+
+        self.show_toast("已添加到收藏夹", f"{name} · 新增 {len(added)} 首")
+        return True
+
+    def open_collection(self, path):
+        """把收藏夹中的歌曲载入播放列表，成功返回 True"""
+        data = self.read_collection(path)
+        if data is None:
+            QMessageBox.warning(
+                self, "打开收藏夹", "无法读取收藏夹文件，可能格式不正确。"
+            )
+            return False
+
+        name = data.get('name') or os.path.splitext(os.path.basename(path))[0]
+
+        songs = []
+        missing = 0
+        for song in data.get('songs') or []:
+            if not isinstance(song, dict) or not song.get('path'):
+                continue
+            song_path = os.path.normpath(song['path'])
+            if not os.path.exists(song_path):
+                missing += 1
+                continue
+            normalized = dict(song)
+            normalized['path'] = song_path
+            songs.append(normalized)
+
+        self.clear_playlist()
+        self.current_collection_path = path
+
+        for song in songs:
+            self.song_list.append(song)
+            display_text = song.get('display_name') or (
+                f"{song.get('title', os.path.basename(song['path']))}"
+                f" - {song.get('artist', '未知艺术家')}"
+            )
+            self.playlist_widget.addItem(QListWidgetItem(display_text))
+
+        self.folder_label.setText(f"收藏夹: {name} ({len(songs)} 首)")
+        self.folder_label.setVisible(True)
+        self.refresh_folder_btn.setVisible(False)
+        self.current_folder_path = ""
+
+        self.save_playlist()
+        # 即使收藏夹为空也要记录，保证重启后仍能识别当前打开的收藏夹
+        self.settings.setValue("current_collection_path", path)
+
+        if missing:
+            QMessageBox.information(
+                self, "打开收藏夹",
+                f"有 {missing} 首歌曲的文件已不存在，已跳过。"
+            )
+        return True
+
+    def rename_collection(self, path, new_name):
+        """重命名收藏夹（同时重命名文件），成功返回 True"""
+        safe_name = self._sanitize_collection_name(new_name)
+        if not safe_name:
+            QMessageBox.warning(
+                self, "重命名收藏夹", "收藏夹名称不能为空，也不能只包含特殊字符。"
+            )
+            return False
+
+        data = self.read_collection(path)
+        if data is None:
+            QMessageBox.warning(
+                self, "重命名收藏夹", "无法读取该收藏夹文件，可能已被删除。"
+            )
+            return False
+
+        new_path = self._collection_file_path(safe_name)
+        same_file = self._path_key(new_path) == self._path_key(path)
+        if not same_file and os.path.exists(new_path):
+            QMessageBox.warning(
+                self, "重命名收藏夹", f"已存在名为“{safe_name}”的收藏夹。"
+            )
+            return False
+
+        try:
+            if not same_file:
+                os.rename(path, new_path)
+        except OSError as e:
+            QMessageBox.warning(self, "重命名失败", f"无法重命名收藏夹文件：\n{e}")
+            return False
+
+        if not self.write_collection(new_path, safe_name, data.get('songs') or []):
+            # 写回失败时尽量恢复原文件名，避免数据落在错误名字下
+            try:
+                if not same_file and os.path.exists(new_path) and not os.path.exists(path):
+                    os.rename(new_path, path)
+            except OSError:
+                pass
+            return False
+
+        if (self.current_collection_path
+                and self._path_key(self.current_collection_path) == self._path_key(path)):
+            self.current_collection_path = new_path
+            self.folder_label.setText(f"收藏夹: {safe_name} ({len(self.song_list)} 首)")
+            self.folder_label.setVisible(True)
+            self.save_playlist()
+
+        return True
+
+    def delete_collection(self, path):
+        """删除收藏夹文件（不会删除歌曲文件），成功返回 True"""
+        data = self.read_collection(path) or {}
+        name = data.get('name') or os.path.splitext(os.path.basename(path))[0]
+
+        reply = QMessageBox.question(
+            self, "删除收藏夹",
+            f"确定要删除收藏夹“{name}”吗？\n（只会删除收藏夹文件，不会删除歌曲文件）",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        if reply != QMessageBox.Yes:
+            return False
+
+        try:
+            os.remove(path)
+        except OSError as e:
+            QMessageBox.warning(self, "删除失败", f"无法删除收藏夹文件：\n{e}")
+            return False
+
+        if (self.current_collection_path
+                and self._path_key(self.current_collection_path) == self._path_key(path)):
+            # 歌曲仍留在播放列表里，只是不再与已删除的收藏夹关联
+            self.current_collection_path = ""
+            self.save_playlist()
+
+        return True
+
+    def _save_current_collection(self):
+        """当前正查看某个收藏夹时，把播放列表的变化同步写回该 JSON 文件"""
+        if not self.current_collection_path:
+            return
+        if not os.path.exists(self.current_collection_path):
+            self.current_collection_path = ""
+            return
+
+        data = self.read_collection(self.current_collection_path) or {}
+        name = data.get('name') or os.path.splitext(
+            os.path.basename(self.current_collection_path)
+        )[0]
+        if self.write_collection(self.current_collection_path, name, self.song_list):
+            self.folder_label.setText(f"收藏夹: {name} ({len(self.song_list)} 首)")
+            self.folder_label.setVisible(True)
+            self.refresh_folder_btn.setVisible(False)
+
+    def _songs_for_items(self, items):
+        """把播放列表控件中的条目转换为歌曲信息字典列表"""
+        songs = []
+        for item in items:
+            row = self.playlist_widget.row(item)
+            if 0 <= row < len(self.song_list):
+                songs.append(self.song_list[row])
+        return songs
+
+    def _add_items_to_collection(self, path, items):
+        """右键菜单：把选中的歌曲添加到指定收藏夹"""
+        self.add_songs_to_collection(path, self._songs_for_items(items))
+
+    def _create_collection_with_items(self, items):
+        """右键菜单：新建收藏夹并把选中的歌曲加进去"""
+        path = self.create_collection_interactive(self._songs_for_items(items))
+        if path:
+            data = self.read_collection(path) or {}
+            name = data.get('name') or os.path.splitext(os.path.basename(path))[0]
+            self.show_toast(
+                "已新建收藏夹",
+                f"{name} · {len(data.get('songs') or [])} 首"
+            )
+
     def clear_playlist(self):
         """清空播放列表"""
         # 停止播放
@@ -1678,6 +2319,7 @@ class MusicPlayer(QMainWindow):
         self.folder_label.setVisible(False)
         self.refresh_folder_btn.setVisible(False)
         self.current_folder_path = ""
+        self.current_collection_path = ""
 
     def clear_playlist_and_settings(self):
         """清空播放列表并删除保存的设置"""
@@ -1690,6 +2332,7 @@ class MusicPlayer(QMainWindow):
         self.settings.remove("current_index")
         self.settings.remove("folder_label")
         self.settings.remove("current_folder_path")
+        self.settings.remove("current_collection_path")
 
 
     def add_files_to_playlist(self, file_paths):
@@ -2098,6 +2741,9 @@ class MusicPlayer(QMainWindow):
             self.settings.setValue("folder_label", folder_name)
             self.settings.setValue("current_folder_path", self.current_folder_path)
 
+            # 保存当前打开的收藏夹文件路径（重启后可继续同步）
+            self.settings.setValue("current_collection_path", self.current_collection_path or "")
+
     def _load_saved_play_mode(self):
         """读取上次的播放模式。
 
@@ -2166,6 +2812,11 @@ class MusicPlayer(QMainWindow):
 
                 # 恢复当前文件夹路径
                 self.current_folder_path = self.settings.value("current_folder_path", "") or ""
+
+                # 恢复当前打开的收藏夹（文件不存在则忽略）
+                saved_collection_path = self.settings.value("current_collection_path", "") or ""
+                if saved_collection_path and os.path.exists(saved_collection_path):
+                    self.current_collection_path = saved_collection_path
 
                 # 若旧 settings 没有保存路径，尝试从歌曲列表推断公共父目录作为兜底
                 if not self.current_folder_path and self.song_list:
@@ -2379,25 +3030,49 @@ class MusicPlayer(QMainWindow):
         if item is None:
             return
         
+        # 右键点在已选中的条目上时，操作作用于全部选中项；否则只作用于该条目
+        items = self.playlist_widget.selectedItems()
+        if item not in items:
+            items = [item]
+        selected_items = list(items)
+
         menu = QMenu()
-        
-        # 重命名动作
-        rename_action = QAction("重命名 (Ctrl+R)", self)
-        rename_action.triggered.connect(lambda: self.rename_playlist_item(item))
-        menu.addAction(rename_action)
-        
-        # 删除动作
-        delete_action = QAction("从列表中删除 (Delete)", self)
-        delete_action.triggered.connect(lambda: self.delete_playlist_item(item))
-        menu.addAction(delete_action)
-        
-        menu.addSeparator()
-        
+
         # 播放动作
         play_action = QAction("播放", self)
         play_action.triggered.connect(lambda: self.play_selected_song(item))
         menu.addAction(play_action)
-        
+
+        menu.addSeparator()
+
+        # 添加到收藏夹
+        favorite_menu = menu.addMenu("添加到收藏夹")
+        collections = self.list_collections()
+        for display_name, collection_path in collections:
+            action = favorite_menu.addAction(display_name)
+            action.triggered.connect(
+                lambda _checked=False, p=collection_path, its=selected_items:
+                self._add_items_to_collection(p, its)
+            )
+        if collections:
+            favorite_menu.addSeparator()
+        new_favorite_action = favorite_menu.addAction("新建收藏夹并添加...")
+        new_favorite_action.triggered.connect(
+            lambda _checked=False, its=selected_items: self._create_collection_with_items(its)
+        )
+
+        menu.addSeparator()
+
+        # 重命名动作
+        rename_action = QAction("重命名 (Ctrl+R)", self)
+        rename_action.triggered.connect(lambda: self.rename_playlist_item(item))
+        menu.addAction(rename_action)
+
+        # 删除动作
+        delete_action = QAction("从列表中删除 (Delete)", self)
+        delete_action.triggered.connect(lambda: self.delete_playlist_item(item))
+        menu.addAction(delete_action)
+
         # 显示菜单
         menu.exec_(self.playlist_widget.mapToGlobal(position))
 
@@ -2430,6 +3105,9 @@ class MusicPlayer(QMainWindow):
 
             # 保存播放列表
             self.save_playlist()
+
+            # 正在查看收藏夹时，同步写回收藏夹文件
+            self._save_current_collection()
 
     def delete_playlist_item(self, item):
         """从播放列表中删除项目"""
@@ -2467,7 +3145,8 @@ class MusicPlayer(QMainWindow):
                 # 保存播放列表
                 self.save_playlist()
 
-    
+                # 正在查看收藏夹时，同步写回收藏夹文件
+                self._save_current_collection()
 
     def check_hotkey_conflicts(self):
         """检查快捷键冲突并提供解决方案"""
