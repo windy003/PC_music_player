@@ -1,7 +1,7 @@
 {
   "name": "欢快赞美诗",
   "created_at": "2026-11-20 16:59:17",
-  "updated_at": "2026-11-20 17:06:45",
+  "updated_at": "2026-11-21 07:04:13",
   "songs": [
     {
       "path": "D:/files/Audio/全/歌中雅歌.mp3",
@@ -16,6 +16,55 @@
       "artist": "未知艺术家",
       "album": "未知专辑",
       "duration": 241
+    },
+    {
+      "path": "D:/files/Audio/全/回家的路1.mp3",
+      "title": "回家的路1.mp3",
+      "artist": "未知艺术家",
+      "album": "未知专辑",
+      "duration": 47
+    },
+    {
+      "path": "D:/files/Audio/全/未知 - 是鹰你就飞起来.MP3",
+      "title": "是鹰你就飞起来",
+      "artist": "未知艺术家",
+      "album": "Download",
+      "duration": 188
+    },
+    {
+      "path": "D:/files/Audio/全/敬拜赞美迎来神同在.mp3",
+      "title": "敬拜赞美迎来神同在.mp3",
+      "artist": "未知艺术家",
+      "album": "未知专辑",
+      "duration": 37
+    },
+    {
+      "path": "D:/files/Audio/全/一点点小事主也听祷告.mp3",
+      "title": "一点点小事主也听祷告.mp3",
+      "artist": "未知艺术家",
+      "album": "未知专辑",
+      "duration": 77
+    },
+    {
+      "path": "D:/files/Audio/全/高山低谷都赞美.mp3",
+      "title": "高山低谷都赞美.mp3",
+      "artist": "未知艺术家",
+      "album": "未知专辑",
+      "duration": 32
+    },
+    {
+      "path": "D:/files/Audio/全/耶稣爱我  摇滚版.mp3",
+      "title": "耶稣爱我  摇滚版.mp3",
+      "artist": "未知艺术家",
+      "album": "未知专辑",
+      "duration": 54
+    },
+    {
+      "path": "D:/files/Audio/全/主把人生看个透.mp3",
+      "title": "主把人生看个透.mp3",
+      "artist": "未知艺术家",
+      "album": "未知专辑",
+      "duration": 48
     }
   ]
 }

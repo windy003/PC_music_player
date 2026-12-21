@@ -1553,8 +1553,8 @@ class MusicPlayer(QMainWindow):
 
         folder_info_layout.addStretch()
 
-        self.refresh_folder_btn = QPushButton("刷新")
-        self.refresh_folder_btn.setToolTip("重新扫描当前文件夹")
+        self.refresh_folder_btn = QPushButton("刷新 (Alt+S)")
+        self.refresh_folder_btn.setToolTip("重新扫描当前文件夹 (Alt+S)")
         self.refresh_folder_btn.clicked.connect(self.refresh_folder)
         self.refresh_folder_btn.setVisible(False)
         folder_info_layout.addWidget(self.refresh_folder_btn)
@@ -1711,6 +1711,7 @@ class MusicPlayer(QMainWindow):
         ("focus_search",      "聚焦搜索框",         "Alt+D",     "focus_search_box"),
         ("clear_search",      "清除搜索",           "Alt+C",     "clear_search"),
         ("locate_current",    "定位当前歌曲",       "Alt+G",     "locate_current_song"),
+        ("refresh_folder",    "刷新文件夹",         "Alt+S",     "refresh_folder"),
         ("rename",            "重命名选中项",       "Ctrl+R",    "rename_current_item"),
         ("delete",            "删除选中项",         "Delete",    "delete_current_item"),
     ]
@@ -1757,6 +1758,21 @@ class MusicPlayer(QMainWindow):
             if callback:
                 shortcut.activated.connect(callback)
             self.local_shortcuts[key] = shortcut
+        self._update_refresh_folder_shortcut_hint()
+
+    def _update_refresh_folder_shortcut_hint(self):
+        """在刷新按钮文字和提示中显示当前快捷键"""
+        shortcut = getattr(self, 'local_shortcuts', {}).get('refresh_folder')
+        if shortcut:
+            hotkey_str = shortcut.key().toString()
+        else:
+            hotkey_str = self.settings.value("local_shortcut_refresh_folder", "Alt+S", type=str)
+        if hotkey_str:
+            self.refresh_folder_btn.setText(f"刷新 ({hotkey_str})")
+            self.refresh_folder_btn.setToolTip(f"重新扫描当前文件夹 ({hotkey_str})")
+        else:
+            self.refresh_folder_btn.setText("刷新")
+            self.refresh_folder_btn.setToolTip("重新扫描当前文件夹")
 
     def apply_local_shortcuts(self, values):
         """根据新值更新所有本地快捷键的按键序列"""
@@ -1764,6 +1780,7 @@ class MusicPlayer(QMainWindow):
             shortcut = self.local_shortcuts.get(key)
             if shortcut and key in values:
                 shortcut.setKey(QKeySequence(values[key]))
+        self._update_refresh_folder_shortcut_hint()
 
     def _set_local_shortcuts_enabled(self, enabled):
         """临时启用/禁用所有本地快捷键（录制快捷键时避免触发旧动作）"""
