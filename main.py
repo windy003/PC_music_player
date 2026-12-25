@@ -1,5 +1,11 @@
 import sys
 import os
+
+# 必须在导入 PyQt5.QtMultimedia 之前设置：
+# Windows 下 Qt 默认使用 DirectShow 后端，无法解码 m4a/AAC；
+# 改用 Windows Media Foundation 后端后可正常播放 m4a。
+os.environ.setdefault('QT_MULTIMEDIA_PREFERRED_PLUGINS', 'windowsmediafoundation')
+
 import random
 import threading
 import time
@@ -29,7 +35,6 @@ from PyQt5.QtCore import (Qt, QTimer, QUrl, pyqtSignal, QSettings, QEvent,
 from PyQt5.QtGui import QIcon, QPixmap, QFont, QKeySequence, QCursor
 from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent, QMediaPlaylist
 import json
-import pygame
 import mutagen
 from mutagen.mp3 import MP3
 from mutagen.id3 import ID3NoHeaderError
@@ -1224,16 +1229,6 @@ class MusicPlayer(QMainWindow):
         # 设置窗口初始大小（用于非最大化状态）
         self.setGeometry(100, 100, 800, 600)
 
-        # 初始化 pygame 音频
-        try:
-            if not pygame.mixer.get_init():
-                pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=2048)
-        except Exception:
-            try:
-                pygame.mixer.init()
-            except Exception:
-                pass
-
         # 播放状态
         self.is_playing = False
         self.current_position = 0
@@ -1241,10 +1236,11 @@ class MusicPlayer(QMainWindow):
         self.volume = 70
         self.current_index = -1  # 当前播放的歌曲索引
         self.music_loaded = False  # 标记是否已加载音乐文件
-        self.seek_offset = 0  # 跳转偏移量，用于修正 pygame.mixer.music.get_pos()
+        self._suppress_end_of_media = False  # 切换/停止媒体时忽略 EndOfMedia 信号
 
-        # 设置初始音量 (pygame 音量范围 0.0-1.0)
-        pygame.mixer.music.set_volume(self.volume / 100.0)
+        # 初始化播放器
+        self.player = QMediaPlayer(self)
+        self.player.setVolume(self.volume)
         
         # 播放模式，取值见 PLAY_MODE_* 常量
         self.play_mode = self.PLAY_MODE_REPEAT
@@ -1850,8 +1846,10 @@ class MusicPlayer(QMainWindow):
 
     def connect_signals(self):
         """连接信号和槽"""
-        # 已改用 pygame，不再使用 QMediaPlayer 的信号
-        pass
+        self.player.positionChanged.connect(self.position_changed)
+        self.player.durationChanged.connect(self.duration_changed)
+        self.player.mediaStatusChanged.connect(self.media_status_changed)
+        self.player.error.connect(self.on_player_error)
 
     def open_file(self):
         """打开音频文件"""
@@ -2310,7 +2308,13 @@ class MusicPlayer(QMainWindow):
     def clear_playlist(self):
         """清空播放列表"""
         # 停止播放
-        pygame.mixer.music.stop()
+        self.is_playing = False
+        self._suppress_end_of_media = True
+        try:
+            self.player.stop()
+            self.player.setMedia(QMediaContent())
+        finally:
+            self._suppress_end_of_media = False
 
         # 清空所有播放列表相关数据
         self.song_list.clear()
@@ -2320,7 +2324,6 @@ class MusicPlayer(QMainWindow):
 
         # 重置播放状态
         self.current_position = 0
-        self.seek_offset = 0
         self.duration = 0
         self.is_playing = False
         self.current_index = -1
@@ -2386,18 +2389,24 @@ class MusicPlayer(QMainWindow):
                     song_info['title'] = str(audio_file['TIT2'])
                 elif 'TITLE' in audio_file:
                     song_info['title'] = str(audio_file['TITLE'][0])
-                
+                elif '\xa9nam' in audio_file:
+                    song_info['title'] = str(audio_file['\xa9nam'][0])
+
                 # 获取艺术家
                 if 'TPE1' in audio_file:
                     song_info['artist'] = str(audio_file['TPE1'])
                 elif 'ARTIST' in audio_file:
                     song_info['artist'] = str(audio_file['ARTIST'][0])
-                
+                elif '\xa9ART' in audio_file:
+                    song_info['artist'] = str(audio_file['\xa9ART'][0])
+
                 # 获取专辑
                 if 'TALB' in audio_file:
                     song_info['album'] = str(audio_file['TALB'])
                 elif 'ALBUM' in audio_file:
                     song_info['album'] = str(audio_file['ALBUM'][0])
+                elif '\xa9alb' in audio_file:
+                    song_info['album'] = str(audio_file['\xa9alb'][0])
                 
                 # 获取时长
                 if hasattr(audio_file, 'info') and hasattr(audio_file.info, 'length'):
@@ -2425,14 +2434,18 @@ class MusicPlayer(QMainWindow):
             song_info = self.song_list[index]
             file_path = song_info['path']
             try:
-                pygame.mixer.music.load(file_path)
-                self.music_loaded = True
-                pygame.mixer.music.play()
                 self.current_index = index
                 self.is_playing = True
                 self.current_position = 0
-                self.seek_offset = 0  # 重置跳转偏移量
+                self.music_loaded = True
+                # setMedia 内部会停止旧媒体，期间忽略可能触发的 EndOfMedia
+                self._suppress_end_of_media = True
+                try:
+                    self.player.setMedia(QMediaContent(QUrl.fromLocalFile(file_path)))
+                finally:
+                    self._suppress_end_of_media = False
                 self.duration = song_info.get('duration', 0) * 1000
+                self.player.play()
                 self.update_current_song_display()
                 self.play_btn.setText("暂停 (Alt+P/空格)")
             except Exception as e:
@@ -2442,15 +2455,18 @@ class MusicPlayer(QMainWindow):
         """切换播放/暂停"""
         try:
             if self.is_playing:
-                pygame.mixer.music.pause()
+                self.player.pause()
                 self.is_playing = False
                 self.play_btn.setText("播放 (Alt+P/空格)")
             else:
                 # 如果音乐已加载，恢复播放
                 if self.music_loaded and self.current_index >= 0:
-                    pygame.mixer.music.unpause()
-                    self.is_playing = True
-                    self.play_btn.setText("暂停 (Alt+P/空格)")
+                    if self.player.mediaStatus() == QMediaPlayer.EndOfMedia:
+                        self.play_song_at_index(self.current_index)
+                    else:
+                        self.player.play()
+                        self.is_playing = True
+                        self.play_btn.setText("暂停 (Alt+P/空格)")
                 # 如果音乐未加载但有歌曲列表，播放当前索引或第一首
                 elif len(self.song_list) > 0:
                     play_index = self.current_index if self.current_index >= 0 else 0
@@ -2525,7 +2541,7 @@ class MusicPlayer(QMainWindow):
     def change_volume(self, value):
         """改变音量"""
         self.volume = value
-        pygame.mixer.music.set_volume(value / 100.0)
+        self.player.setVolume(value)
         self.volume_label.setText(f"{value}%")
 
         # 保存音量设置
@@ -2615,25 +2631,21 @@ class MusicPlayer(QMainWindow):
 
     def seek_backward(self):
         """后退5秒"""
-        if self.is_playing and self.current_index >= 0:
-            # pygame 不支持直接 seek，需要重新播放并跳转
+        if (self.is_playing or self.music_loaded) and self.current_index >= 0:
             new_position = max(0, self.current_position - 5000)
             self.seek_to_position(new_position)
 
     def seek_forward(self):
         """前进5秒"""
-        if self.is_playing and self.current_index >= 0:
+        if (self.is_playing or self.music_loaded) and self.current_index >= 0:
             new_position = min(self.duration, self.current_position + 5000)
             self.seek_to_position(new_position)
 
     def seek_to_position(self, position_ms):
         """跳转到指定位置（毫秒）"""
-        if self.current_index >= 0:
+        if self.current_index >= 0 and self.music_loaded:
             try:
-                # pygame.mixer.music.play(start=) 使用秒为单位
-                pygame.mixer.music.play(start=position_ms / 1000.0)
-                # 设置跳转偏移量，因为 get_pos() 会从 0 开始计算
-                self.seek_offset = position_ms
+                self.player.setPosition(int(position_ms))
                 self.current_position = position_ms
             except Exception as e:
                 print(f"跳转失败: {e}")
@@ -2659,22 +2671,14 @@ class MusicPlayer(QMainWindow):
 
     def update_progress(self):
         """更新进度"""
-        if self.is_playing:
-            # 使用 pygame 获取当前播放位置
+        if self.is_playing and self.music_loaded:
             try:
-                # 先检查歌曲是否播放结束
-                if not pygame.mixer.music.get_busy():
-                    self.on_song_finished()
-                    return
-
-                pos = pygame.mixer.music.get_pos()  # 返回毫秒（从当前play()调用开始）
-                if pos >= 0:
-                    # 加上跳转偏移量得到实际位置
-                    actual_pos = pos + self.seek_offset
-                    self.current_position = actual_pos
-                    self.progress_slider.setValue(actual_pos)
-                    self.time_label.setText(self.format_time(actual_pos))
-            except:
+                pos = self.player.position()
+                self.current_position = pos
+                if not self.progress_slider.isSliderDown():
+                    self.progress_slider.setValue(pos)
+                    self.time_label.setText(self.format_time(pos))
+            except Exception:
                 pass
 
     def on_song_finished(self):
@@ -2686,6 +2690,20 @@ class MusicPlayer(QMainWindow):
         else:  # 智能单曲循环
             self.play_song_at_index(self.current_index)
 
+    def media_status_changed(self, status):
+        """媒体状态改变：播放结束时切歌"""
+        if status == QMediaPlayer.EndOfMedia and self.is_playing and not self._suppress_end_of_media:
+            self.on_song_finished()
+
+    def on_player_error(self, error):
+        """播放出错"""
+        if error != QMediaPlayer.NoError:
+            message = self.player.errorString() or "无法播放该音频文件"
+            print(f"播放失败: {message}")
+            self.is_playing = False
+            self.play_btn.setText("播放 (Alt+P/空格)")
+            self.show_toast("播放失败", message)
+
     def position_changed(self, position):
         """播放位置改变"""
         self.current_position = position
@@ -2695,9 +2713,6 @@ class MusicPlayer(QMainWindow):
         self.duration = duration
         self.progress_slider.setRange(0, duration)
         self.total_time_label.setText(self.format_time(duration))
-
-    # playlist_position_changed 和 media_status_changed 已移除
-    # 使用 update_current_song_display 和 on_song_finished 代替
 
     def format_time(self, ms):
         """格式化时间"""
@@ -2825,7 +2840,7 @@ class MusicPlayer(QMainWindow):
                 volume = self.settings.value("volume", 70, type=int)
                 if 0 <= volume <= 100:
                     self.volume_slider.setValue(volume)
-                    pygame.mixer.music.set_volume(volume / 100.0)
+                    self.player.setVolume(volume)
 
                 # 恢复当前文件夹路径
                 self.current_folder_path = self.settings.value("current_folder_path", "") or ""
@@ -3153,8 +3168,13 @@ class MusicPlayer(QMainWindow):
 
                 # 如果删除的是当前播放的歌曲，调整索引
                 if item_index == self.current_index:
-                    pygame.mixer.music.stop()
                     self.is_playing = False
+                    self._suppress_end_of_media = True
+                    try:
+                        self.player.stop()
+                    finally:
+                        self._suppress_end_of_media = False
+                    self.music_loaded = False
                     self.current_index = -1
                 elif item_index < self.current_index:
                     self.current_index -= 1
@@ -3215,11 +3235,11 @@ class MusicPlayer(QMainWindow):
         if hasattr(self, 'hotkey_event_timer'):
             self.hotkey_event_timer.stop()
 
-        # 停止 pygame
+        # 停止播放
         try:
-            pygame.mixer.music.stop()
-            pygame.mixer.quit()
-        except:
+            self.is_playing = False
+            self.player.stop()
+        except Exception:
             pass
 
         # 保存当前播放列表
@@ -3241,11 +3261,11 @@ class MusicPlayer(QMainWindow):
         if hasattr(self, 'hotkey_event_timer'):
             self.hotkey_event_timer.stop()
 
-        # 停止 pygame
+        # 停止播放
         try:
-            pygame.mixer.music.stop()
-            pygame.mixer.quit()
-        except:
+            self.is_playing = False
+            self.player.stop()
+        except Exception:
             pass
 
         # 保存当前播放列表
@@ -3268,8 +3288,7 @@ class MusicPlayer(QMainWindow):
 
 
 def main():
-    # 不再强制使用WMF后端（可能导致某些文件无法播放）
-    # os.environ['QT_MULTIMEDIA_PREFERRED_PLUGINS'] = 'windowsmediafoundation'
+    # 播放后端已在文件顶部指定为 windowsmediafoundation（支持 m4a/AAC）
     # 抑制 Qt 视频相关的警告信息
     os.environ['QT_LOGGING_RULES'] = '*.debug=false;qt.multimedia.*=false'
 
